@@ -45,6 +45,7 @@ import qualified Database.PostgreSQL.Simple.Internal as Pg
 import           Database.PostgreSQL.Simple.Internal (connectionHandle)
 import qualified Database.PostgreSQL.Simple.Types as Pg (Query(..))
 
+import           Foreign.C.Types (CInt)
 import qualified Conduit as C
 import           Data.Int (Int64)
 import           Data.Maybe (fromMaybe)
@@ -211,7 +212,7 @@ streamingRunQueryReturning (conn@Pg.Connection {connectionHandle}) x = do
           errMsg <- fromMaybe "No libpq error provided" <$> liftIO (Pg.errorMessage conn')
           Fail.fail (show errMsg))
 
-streamResults :: (Fail.MonadFail m, FromBackendRow Postgres r, MonadIO m) => Pg.Connection -> Pq.Connection -> Maybe [Pg.Field] -> C.ConduitT i r m ()
+streamResults :: (Fail.MonadFail m, FromBackendRow Postgres r, MonadIO m) => Pg.Connection -> Pq.Connection -> Maybe (CInt, [Pg.Field]) -> C.ConduitT i r m ()
 streamResults (conn@Pg.Connection {connectionHandle}) conn' fields = do
   nextRow <- liftIO (Pg.getResult conn')
   case nextRow of
@@ -220,11 +221,11 @@ streamResults (conn@Pg.Connection {connectionHandle}) conn' fields = do
       liftIO (Pg.resultStatus row) >>=
       \case
         Pg.SingleTuple ->
-          do fields' <- liftIO (maybe (getFields row) pure fields)
+          do fields'@(colCount, fs) <- liftIO (maybe (getFieldsWithCount row) pure fields)
              parsedRow <- liftIO $ bracket
                (putMVar connectionHandle conn')
                (\_ -> takeMVar connectionHandle)
-               (\_ -> runPgRowReader conn 0 row fields' fromBackendRow)
+               (\_ -> runPgRowReaderWithCount conn 0 row colCount fs fromBackendRow)
              case parsedRow of
                Left err -> liftIO (bailEarly conn' row ("Could not read row: " <> show err))
                Right parsedRow' ->

@@ -1,5 +1,6 @@
 {-# OPTIONS_GHC -fno-warn-orphans -fno-warn-partial-type-signatures #-}
 
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE PartialTypeSignatures #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ConstraintKinds #-}
@@ -19,7 +20,7 @@ module Database.Beam.Postgres.Connection
 
   , runBeamPostgres, runBeamPostgresDebug
 
-  , pgRenderSyntax, runPgRowReader, getFields
+  , pgRenderSyntax, runPgRowReader, runPgRowReaderWithCount, getFields, getFieldsWithCount
 
   , withPgDebug
 
@@ -61,6 +62,7 @@ import qualified Control.Monad.Fail as Fail
 import           Data.ByteString (ByteString)
 import           Data.ByteString.Builder (toLazyByteString, byteString)
 import qualified Data.ByteString.Lazy as BL
+import           Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import           Data.Maybe (listToMaybe, fromMaybe)
 import           Data.Proxy
 import           Data.String
@@ -121,28 +123,38 @@ pgRenderSyntax conn (PgSyntax mkQuery) =
 
 -- * Run row readers
 
-getFields :: Pg.Result -> IO [Pg.Field]
-getFields res = do
+getFieldsWithCount :: Pg.Result -> IO (CInt, [Pg.Field])
+getFieldsWithCount res = do
   Pg.Col colCount <- Pg.nfields res
 
-  let getField col =
-        Pg.Field res (Pg.Col col) <$> Pg.ftype res (Pg.Col col)
+  let getField !col = do
+        !oid <- Pg.ftype res (Pg.Col col)
+        pure $! Pg.Field res (Pg.Col col) oid
 
-  mapM getField [0..colCount - 1]
+  fields <- mapM getField [0..colCount - 1]
+  pure (colCount, fields)
+
+getFields :: Pg.Result -> IO [Pg.Field]
+getFields res = snd <$> getFieldsWithCount res
 
 runPgRowReader ::
   Pg.Connection -> Pg.Row -> Pg.Result -> [Pg.Field] -> FromBackendRowM Postgres a -> IO (Either BeamRowReadError a)
-runPgRowReader conn rowIdx res fields (FromBackendRowM readRow) =
-  Pg.nfields res >>= \(Pg.Col colCount) ->
-  runF readRow finish step 0 colCount fields
+runPgRowReader conn rowIdx res fields readRow = do
+  Pg.Col colCount <- Pg.nfields res
+  runPgRowReaderWithCount conn rowIdx res colCount fields readRow
+
+runPgRowReaderWithCount ::
+  Pg.Connection -> Pg.Row -> Pg.Result -> CInt -> [Pg.Field] -> FromBackendRowM Postgres a -> IO (Either BeamRowReadError a)
+runPgRowReaderWithCount conn rowIdx res !colCount fields (FromBackendRowM readRow) =
+  runF readRow finish step 0 fields
   where
 
-    step :: forall x. FromBackendRowF Postgres (CInt -> CInt -> [PgI.Field] -> IO (Either BeamRowReadError x))
-         -> CInt -> CInt -> [PgI.Field] -> IO (Either BeamRowReadError x)
-    step (ParseOneField _) curCol colCount [] = pure (Left (BeamRowReadError (Just (fromIntegral curCol)) (ColumnNotEnoughColumns (fromIntegral colCount))))
-    step (ParseOneField _) curCol colCount _
+    step :: forall x. FromBackendRowF Postgres (CInt -> [PgI.Field] -> IO (Either BeamRowReadError x))
+         -> CInt -> [PgI.Field] -> IO (Either BeamRowReadError x)
+    step (ParseOneField _) !curCol [] = pure (Left (BeamRowReadError (Just (fromIntegral curCol)) (ColumnNotEnoughColumns (fromIntegral colCount))))
+    step (ParseOneField _) !curCol _
       | curCol >= colCount = pure (Left (BeamRowReadError (Just (fromIntegral curCol)) (ColumnNotEnoughColumns (fromIntegral colCount))))
-    step (ParseOneField (next' :: next -> _)) curCol colCount (field:remainingFields) =
+    step (ParseOneField (next' :: next -> _)) !curCol (field:remainingFields) =
       do fieldValue <- Pg.getvalue' res rowIdx (Pg.Col curCol)
          res' <- Pg.runConversion (Pg.fromField field fieldValue) conn
          case res' of
@@ -155,32 +167,32 @@ runPgRowReader conn rowIdx res fields (FromBackendRowM readRow) =
                             Pg.ConversionFailed { Pg.errSQLType = sql
                                                 , Pg.errHaskellType = hs
                                                 , Pg.errMessage = msg
-                                                , Pg.errSQLField = field } ->
-                              pure (ColumnTypeMismatch hs sql ("Conversion failed for field'" <> field <> "': " <> msg))
+                                                , Pg.errSQLField = field' } ->
+                              pure (ColumnTypeMismatch hs sql ("Conversion failed for field'" <> field' <> "': " <> msg))
                             Pg.Incompatible { Pg.errSQLType = sql
                                             , Pg.errHaskellType = hs
                                             , Pg.errMessage = msg
-                                            , Pg.errSQLField = field } ->
-                              pure (ColumnTypeMismatch hs sql ("Incompatible field: '" <> field <> "': " <> msg))
+                                            , Pg.errSQLField = field' } ->
+                              pure (ColumnTypeMismatch hs sql ("Incompatible field: '" <> field' <> "': " <> msg))
                             Pg.UnexpectedNull {} ->
                               pure ColumnUnexpectedNull
              in pure (Left (BeamRowReadError (Just (fromIntegral curCol)) err))
-           Pg.Ok x -> next' x (curCol + 1) colCount remainingFields
+           Pg.Ok x -> next' x (curCol + 1) remainingFields
 
-    step (Alt (FromBackendRowM a) (FromBackendRowM b) next) curCol colCount cols =
-      do aRes <- runF a (\x curCol' colCount' cols' -> pure (Right (next x curCol' colCount' cols'))) step curCol colCount cols
+    step (Alt (FromBackendRowM a) (FromBackendRowM b) next) !curCol cols =
+      do aRes <- runF a (\x !curCol' cols' -> pure (Right (next x curCol' cols'))) step curCol cols
          case aRes of
            Right next' -> next'
            Left aErr -> do
-             bRes <- runF b (\x curCol' colCount' cols' -> pure (Right (next x curCol' colCount' cols'))) step curCol colCount cols
+             bRes <- runF b (\x !curCol' cols' -> pure (Right (next x curCol' cols'))) step curCol cols
              case bRes of
                Right next' -> next'
                Left {} -> pure (Left aErr)
 
-    step (FailParseWith err) _ _ _ =
+    step (FailParseWith err) _ _ =
       pure (Left err)
 
-    finish x _ _ _ = pure (Right x)
+    finish x _ _ = pure (Right x)
 
 withPgDebug :: (String -> IO ()) -> Pg.Connection -> Pg a -> IO (Either BeamRowReadError a)
 withPgDebug dbg conn (Pg action) =
@@ -195,7 +207,8 @@ withPgDebug dbg conn (Pg action) =
         do query <- pgRenderSyntax conn syntax
            let Pg process = mkProcess (Pg (liftF (PgFetchNext id)))
            dbg (T.unpack (decodeUtf8 query))
-           action' <- runF process finishProcess stepProcess Nothing
+           fieldsCache <- newIORef Nothing
+           action' <- runF process finishProcess (stepProcess fieldsCache) Nothing
            case action' of
              PgStreamDone (Right x) -> Pg.execute_ conn (Pg.Query query) >> next x
              PgStreamDone (Left err) -> pure (Left err)
@@ -230,8 +243,10 @@ withPgDebug dbg conn (Pg action) =
            sts <- Pg.resultStatus res
            case sts of
              Pg.TuplesOk -> do
+               (colCount, fields) <- getFieldsWithCount res
+               Pg.Row rowCount <- Pg.ntuples res
                let Pg process = mkProcess (Pg (liftF (PgFetchNext id)))
-               runF process (\x _ -> Pg.unsafeFreeResult res >> next x) (stepReturningList res) 0
+               runF process (\x _ -> Pg.unsafeFreeResult res >> next x) (stepReturningList res colCount rowCount fields) 0
              _ -> Pg.throwResultError errMsg res sts
 
       stepReturningNone :: forall a. PgF (IO (Either BeamRowReadError a)) -> IO (Either BeamRowReadError a)
@@ -240,40 +255,48 @@ withPgDebug dbg conn (Pg action) =
       stepReturningNone (PgFetchNext next) = next Nothing
       stepReturningNone (PgRunReturning {}) = pure (Left (BeamRowReadError Nothing (ColumnErrorInternal  "Nested queries not allowed")))
 
-      stepReturningList :: forall a. Pg.Result -> PgF (CInt -> IO (Either BeamRowReadError a)) -> CInt -> IO (Either BeamRowReadError a)
-      stepReturningList _   (PgLiftIO action' next) rowIdx = action' >>= \x -> next x rowIdx
-      stepReturningList res (PgFetchNext next) rowIdx =
-        do fields <- getFields res
-           Pg.Row rowCount <- Pg.ntuples res
-           if rowIdx >= rowCount
-             then next Nothing rowIdx
-             else runPgRowReader conn (Pg.Row rowIdx) res fields fromBackendRow >>= \case
-                    Left err -> pure (Left err)
-                    Right r -> next (Just r) (rowIdx + 1)
-      stepReturningList _   (PgRunReturning {}) _ = pure (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed")))
-      stepReturningList _   (PgLiftWithHandle {}) _ = pure (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed")))
+      stepReturningList :: forall a. Pg.Result -> CInt -> CInt -> [Pg.Field] -> PgF (CInt -> IO (Either BeamRowReadError a)) -> CInt -> IO (Either BeamRowReadError a)
+      stepReturningList _   _         _         _      (PgLiftIO action' next) !rowIdx = action' >>= \x -> next x rowIdx
+      stepReturningList res !colCount !rowCount fields (PgFetchNext next) !rowIdx =
+        if rowIdx >= rowCount
+          then next Nothing rowIdx
+          else runPgRowReaderWithCount conn (Pg.Row rowIdx) res colCount fields fromBackendRow >>= \case
+                 Left err -> pure (Left err)
+                 Right r -> next (Just r) (rowIdx + 1)
+      stepReturningList _   _         _         _      (PgRunReturning {}) _ = pure (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed")))
+      stepReturningList _   _         _         _      (PgLiftWithHandle {}) _ = pure (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed")))
 
       finishProcess :: forall a. a -> Maybe PgI.Row -> IO (PgStream a)
       finishProcess x _ = pure (PgStreamDone (Right x))
 
-      stepProcess :: forall a. PgF (Maybe PgI.Row -> IO (PgStream a)) -> Maybe PgI.Row -> IO (PgStream a)
-      stepProcess (PgLiftIO action' next) row = action' >>= flip next row
-      stepProcess (PgFetchNext next) Nothing =
+      getCachedFields :: IORef (Maybe (Pg.Result, CInt, [Pg.Field])) -> Pg.Result -> IO (CInt, [Pg.Field])
+      getCachedFields cacheRef res = do
+        cached <- readIORef cacheRef
+        case cached of
+          Just (res', colCount, fields) | res' == res -> pure (colCount, fields)
+          _ -> do
+            (colCount, fields) <- getFieldsWithCount res
+            writeIORef cacheRef (Just (res, colCount, fields))
+            pure (colCount, fields)
+
+      stepProcess :: forall a. IORef (Maybe (Pg.Result, CInt, [Pg.Field])) -> PgF (Maybe PgI.Row -> IO (PgStream a)) -> Maybe PgI.Row -> IO (PgStream a)
+      stepProcess _        (PgLiftIO action' next) row = action' >>= flip next row
+      stepProcess cacheRef (PgFetchNext next) Nothing =
         pure . PgStreamContinue $ \res ->
         case res of
           Nothing -> next Nothing Nothing
           Just (PgI.Row rowIdx res') ->
-            getFields res' >>= \fields ->
-            runPgRowReader conn rowIdx res' fields fromBackendRow >>= \case
+            getCachedFields cacheRef res' >>= \(colCount, fields) ->
+            runPgRowReaderWithCount conn rowIdx res' colCount fields fromBackendRow >>= \case
               Left err -> pure (PgStreamDone (Left err))
               Right r -> next (Just r) Nothing
-      stepProcess (PgFetchNext next) (Just (PgI.Row rowIdx res)) =
-        getFields res >>= \fields ->
-        runPgRowReader conn rowIdx res fields fromBackendRow >>= \case
+      stepProcess cacheRef (PgFetchNext next) (Just (PgI.Row rowIdx res)) =
+        getCachedFields cacheRef res >>= \(colCount, fields) ->
+        runPgRowReaderWithCount conn rowIdx res colCount fields fromBackendRow >>= \case
           Left err -> pure (PgStreamDone (Left err))
           Right r -> pure (PgStreamContinue (next (Just r)))
-      stepProcess (PgRunReturning {}) _ = pure (PgStreamDone (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed"))))
-      stepProcess (PgLiftWithHandle _ _) _ = pure (PgStreamDone (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed"))))
+      stepProcess _        (PgRunReturning {}) _ = pure (PgStreamDone (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed"))))
+      stepProcess _        (PgLiftWithHandle _ _) _ = pure (PgStreamDone (Left (BeamRowReadError Nothing (ColumnErrorInternal "Nested queries not allowed"))))
 
       runConsumer :: forall a. PgStream a -> PgI.Row -> IO (PgStream a)
       runConsumer s@(PgStreamDone {}) _ = pure s
@@ -368,9 +391,9 @@ instance MonadBeam Postgres Pg where
           let collectM acc = do
                 a <- next
                 case a of
-                  Nothing -> pure (acc [])
-                  Just x -> collectM (acc . (x:))
-          in collectM id
+                  Nothing -> pure (reverse acc)
+                  Just x -> collectM (x : acc)
+          in collectM []
 
 instance MonadBeamInsertReturning Postgres Pg where
     runInsertReturningList i = do
