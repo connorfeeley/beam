@@ -75,6 +75,24 @@ reusableForCTE tblNm =
                                  (\_ -> Nothing)
                                  (rewriteThread @QAnyScope @res proxyS . snd)))
 
+selectingWith :: forall res be db
+               . ( BeamSql99CommonTableExpressionBackend be, HasQBuilder be
+                 , Projectible be res
+                 , ThreadRewritable QAnyScope res )
+              => (Text -> [Text] -> BeamSqlBackendSelectSyntax be -> BeamSql99BackendCTESyntax be)
+              -> Q be db QAnyScope res -> With be db (ReusableQ be db res)
+selectingWith mkCte q =
+  With $ do
+    cteId <- get
+    put (cteId + 1)
+
+    let tblNm = fromString ("cte" ++ show cteId)
+
+        (_ :: res, fieldNames) = mkFieldNames @be (qualifiedField tblNm)
+    tell (Nonrecursive, [ mkCte tblNm fieldNames (buildSqlQuery (tblNm <> "_") q) ])
+
+    pure (reusableForCTE tblNm)
+
 -- | Introduce the result of a query as a result in a common table
 -- expression. The returned value can be used in future queries by
 -- applying 'reuse'.
@@ -83,17 +101,38 @@ selecting :: forall res be db
              , Projectible be res
              , ThreadRewritable QAnyScope res )
           => Q be db QAnyScope res -> With be db (ReusableQ be db res)
-selecting q =
-  With $ do
-    cteId <- get
-    put (cteId + 1)
+selecting = selectingWith cteSubquerySyntax
 
-    let tblNm = fromString ("cte" ++ show cteId)
+-- | Introduce the result of a query as a materialized common table
+-- expression (@AS MATERIALIZED (...)@). The returned value can be used
+-- in future queries by applying 'reuse'.
+selectingMaterialized :: forall res be db
+                       . ( BeamSql99MaterializedCTEBackend be, HasQBuilder be
+                         , Projectible be res
+                         , ThreadRewritable QAnyScope res )
+                      => Q be db QAnyScope res -> With be db (ReusableQ be db res)
+selectingMaterialized = selectingWith cteSubqueryMaterializedSyntax
 
-        (_ :: res, fieldNames) = mkFieldNames @be (qualifiedField tblNm)
-    tell (Nonrecursive, [ cteSubquerySyntax tblNm fieldNames (buildSqlQuery (tblNm <> "_") q) ])
+-- | Introduce the result of a query as a non-materialized common table
+-- expression (@AS NOT MATERIALIZED (...)@). The returned value can be
+-- used in future queries by applying 'reuse'.
+selectingNotMaterialized :: forall res be db
+                          . ( BeamSql99MaterializedCTEBackend be, HasQBuilder be
+                            , Projectible be res
+                            , ThreadRewritable QAnyScope res )
+                         => Q be db QAnyScope res -> With be db (ReusableQ be db res)
+selectingNotMaterialized = selectingWith cteSubqueryNotMaterializedSyntax
 
-    pure (reusableForCTE tblNm)
+-- | Introduce a recursive common table expression without requiring
+-- @RecursiveDo@. The callback receives the 'ReusableQ' handle for the
+-- CTE itself, which can be referenced via 'reuse' in the recursive term.
+selectingRecursive :: forall res be db
+                    . ( BeamSql99RecursiveCTEBackend be, HasQBuilder be
+                      , Projectible be res
+                      , ThreadRewritable QAnyScope res )
+                   => (ReusableQ be db res -> Q be db QAnyScope res)
+                   -> With be db (ReusableQ be db res)
+selectingRecursive mkQ = mfix (selecting . mkQ)
 
 -- | Introduces the result of a previous 'selecting' (a CTE) into a new query
 reuse :: forall s be db res

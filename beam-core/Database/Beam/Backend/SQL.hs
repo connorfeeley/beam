@@ -17,6 +17,7 @@ module Database.Beam.Backend.SQL
   , BeamSql99AggregationBackend
   , BeamSql99ConcatExpressionBackend
   , BeamSql99CommonTableExpressionBackend
+  , BeamSql99MaterializedCTEBackend
   , BeamSql99RecursiveCTEBackend
   , BeamSql2003ExpressionBackend
 
@@ -268,6 +269,9 @@ type BeamSql99CommonTableExpressionBackend be =
     , IsSql99CommonTableExpressionSelectSyntax (BeamSqlBackendSelectSyntax be)
     , IsSql99CommonTableExpressionSyntax (BeamSql99BackendCTESyntax be)
     , Sql99CTESelectSyntax (BeamSql99BackendCTESyntax be) ~ BeamSqlBackendSelectSyntax be )
+type BeamSql99MaterializedCTEBackend be =
+    ( BeamSql99CommonTableExpressionBackend be
+    , IsSql99MaterializedCommonTableExpressionSyntax (BeamSql99BackendCTESyntax be) )
 type BeamSql99RecursiveCTEBackend be=
     ( BeamSql99CommonTableExpressionBackend be
     , IsSql99RecursiveCommonTableExpressionSelectSyntax (BeamSqlBackendSelectSyntax be) )

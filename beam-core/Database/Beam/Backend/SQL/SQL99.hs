@@ -9,6 +9,7 @@ module Database.Beam.Backend.SQL.SQL99
   , IsSql99AggregationExpressionSyntax(..)
   , IsSql99CommonTableExpressionSelectSyntax(..)
   , IsSql99CommonTableExpressionSyntax(..)
+  , IsSql99MaterializedCommonTableExpressionSyntax(..)
   , IsSql99RecursiveCommonTableExpressionSelectSyntax(..)
   , IsSql99SelectSyntax(..)
   , IsSql99DataTypeSyntax(..) ) where
@@ -67,3 +68,12 @@ class IsSql99CommonTableExpressionSyntax syntax where
   type Sql99CTESelectSyntax syntax :: Type
 
   cteSubquerySyntax :: Text -> [Text] -> Sql99CTESelectSyntax syntax -> syntax
+
+-- | Extension of 'IsSql99CommonTableExpressionSyntax' for backends that support
+-- @AS MATERIALIZED@ / @AS NOT MATERIALIZED@ CTE hints (e.g., PostgreSQL 12+,
+-- SQLite 3.35+).
+class IsSql99CommonTableExpressionSyntax syntax =>
+  IsSql99MaterializedCommonTableExpressionSyntax syntax where
+
+  cteSubqueryMaterializedSyntax :: Text -> [Text] -> Sql99CTESelectSyntax syntax -> syntax
+  cteSubqueryNotMaterializedSyntax :: Text -> [Text] -> Sql99CTESelectSyntax syntax -> syntax

@@ -593,6 +593,7 @@ instance IsSql99CommonTableExpressionSelectSyntax PgSelectSyntax where
         PgSelectSyntax $
         emit "WITH " <>
         pgSepBy (emit ", ") (map fromPgCommonTableExpression ctes) <>
+        emit " " <>
         select
 
 instance IsSql99RecursiveCommonTableExpressionSelectSyntax PgSelectSyntax where
@@ -600,6 +601,7 @@ instance IsSql99RecursiveCommonTableExpressionSelectSyntax PgSelectSyntax where
         PgSelectSyntax $
         emit "WITH RECURSIVE " <>
         pgSepBy (emit ", ") (map fromPgCommonTableExpression ctes) <>
+        emit " " <>
         select
 
 instance IsSql99CommonTableExpressionSyntax PgCommonTableExpressionSyntax where
@@ -609,6 +611,17 @@ instance IsSql99CommonTableExpressionSyntax PgCommonTableExpressionSyntax where
         PgCommonTableExpressionSyntax $
         pgQuotedIdentifier tbl <> pgParens (pgSepBy (emit ",") (map pgQuotedIdentifier fields)) <>
         emit " AS " <> pgParens select
+
+instance IsSql99MaterializedCommonTableExpressionSyntax PgCommonTableExpressionSyntax where
+    cteSubqueryMaterializedSyntax tbl fields (PgSelectSyntax select) =
+        PgCommonTableExpressionSyntax $
+        pgQuotedIdentifier tbl <> pgParens (pgSepBy (emit ",") (map pgQuotedIdentifier fields)) <>
+        emit " AS MATERIALIZED " <> pgParens select
+
+    cteSubqueryNotMaterializedSyntax tbl fields (PgSelectSyntax select) =
+        PgCommonTableExpressionSyntax $
+        pgQuotedIdentifier tbl <> pgParens (pgSepBy (emit ",") (map pgQuotedIdentifier fields)) <>
+        emit " AS NOT MATERIALIZED " <> pgParens select
 
 instance IsSql2008BigIntDataTypeSyntax PgDataTypeSyntax where
   bigIntType = PgDataTypeSyntax (PgDataTypeDescrOid (Pg.typoid Pg.int8) Nothing) (emit "BIGINT") bigIntType

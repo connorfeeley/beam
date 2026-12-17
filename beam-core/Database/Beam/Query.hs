@@ -100,7 +100,7 @@ import Prelude hiding (lookup)
 
 import Database.Beam.Query.Aggregate
 import Database.Beam.Query.Combinators
-import Database.Beam.Query.CTE ( With, ReusableQ, selecting, reuse )
+import Database.Beam.Query.CTE ( With, ReusableQ, selecting, selectingMaterialized, selectingNotMaterialized, selectingRecursive, reuse )
 import qualified Database.Beam.Query.CTE as CTE
 import Database.Beam.Query.CustomSQL
 import Database.Beam.Query.DataTypes
