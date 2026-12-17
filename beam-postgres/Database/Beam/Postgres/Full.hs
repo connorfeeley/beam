@@ -1,4 +1,5 @@
 {-# OPTIONS_GHC -fno-warn-orphans #-}
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TupleSections #-}
@@ -22,6 +23,7 @@ module Database.Beam.Postgres.Full
 
   -- ** Lateral joins
   , lateral_
+  , leftJoinLateral_
 
   -- * @INSERT@ and @INSERT RETURNING@
   , insert, insertOnlyReturning, insertReturning
@@ -179,7 +181,8 @@ insert tbl@(DatabaseEntity dt@(DatabaseTable {})) values onConflict_ =
       SqlInsertNoRows
 
 
-insertOnlyReturning :: (ProjectibleWithPredicate AnyType () T.Text (QExprToField r))
+insertOnlyReturning :: forall r a be table s
+                     . (ProjectibleWithPredicate AnyType () T.Text (QExprToField r))
                     => Projectible Postgres a
                     => DatabaseEntity Postgres be (TableEntity table)
                     -> (table (QField s) -> QExprToField r)
@@ -208,6 +211,7 @@ insertOnlyReturning (DatabaseEntity tbl@(DatabaseTable {}))
                                  (mkProj tblFields))
      tblQ = changeBeamRep (\(Columnar' f) -> Columnar' (QExpr (\_ -> fieldE (qualifiedField (dbTableCurrentName tbl) (_fieldName f))))) tblSettings
      -- Use 'QField True'; otherwise using 'current_' generates an unqualified (ambiguous) column name in 'UPDATE SET'.
+     tblFields :: forall s'. table (QField s')
      tblFields = changeBeamRep (\(Columnar' f) -> Columnar' (QField True (dbTableCurrentName tbl) (_fieldName f))) tblSettings
      insertOnlyStmt fields values =
          emit "INSERT INTO " <> fromPgTableName (tableName (dbTableSchema tbl) (dbTableCurrentName tbl)) <>
@@ -292,12 +296,12 @@ newtype PgInsertOnConflict (tbl :: (Type -> Type) -> Type) =
 -- >     b <- _tableB database
 -- >     guard_ (_bField1 b ==. _aField1 a)
 -- >     pure (a, b0
-lateral_ :: forall s a b db
+lateral_ :: forall s s' a b db
           . ( ThreadRewritable s a, ThreadRewritable (QNested s) b, Projectible Postgres b )
-         => a -> (WithRewrittenThread s (QNested s) a -> Q Postgres db (QNested s) b)
+         => a -> (WithRewrittenThread s s' a -> Q Postgres db (QNested s) b)
          -> Q Postgres db s (WithRewrittenThread (QNested s) s b)
 lateral_ using mkSubquery = do
-  let Q subquery = mkSubquery (rewriteThread (Proxy @(QNested s)) using)
+  let Q subquery = mkSubquery (rewriteThread (Proxy @s') using)
   Q (liftF (QArbitraryJoin subquery
                            "lat_"
                            (\a b on' ->
@@ -310,6 +314,31 @@ lateral_ using mkSubquery = do
                                   fromPgFrom a <> emit " JOIN LATERAL " <> fromPgFrom b <> emit " ON " <> fromPgExpression on'')
                            (\_ -> Nothing)
                            (rewriteThread (Proxy @s))))
+
+-- | Postgres @LEFT JOIN LATERAL (...) ON TRUE@ support.
+--
+-- Like 'lateral_', allows the right-hand subquery to reference columns from the
+-- left-hand side of the join, but preserves rows from the left-hand side with
+-- @NULL@s when the lateral subquery returns no rows.
+leftJoinLateral_ :: forall s s' a b db
+                  . ( ThreadRewritable s a
+                    , ThreadRewritable (QNested s) b
+                    , Projectible Postgres b
+                    , Retaggable (QExpr Postgres s) (WithRewrittenThread (QNested s) s b) )
+                 => a -> (WithRewrittenThread s s' a -> Q Postgres db (QNested s) b)
+                 -> Q Postgres db s (Retag Nullable (WithRewrittenThread (QNested s) s b))
+leftJoinLateral_ using mkSubquery = do
+  let Q subquery = mkSubquery (rewriteThread (Proxy @s') using)
+  Q (liftF (QArbitraryJoin subquery
+                           "lat_"
+                           (\a b on' ->
+                              PgFromSyntax $
+                              fromPgFrom a <> emit " LEFT JOIN LATERAL " <> fromPgFrom b <>
+                              emit " ON " <> maybe (emit "TRUE") fromPgExpression on')
+                           (\_ -> Nothing)
+                           (\r -> retag (\(Columnar' (QExpr e) :: Columnar' (QExpr Postgres s) x) ->
+                                           Columnar' (QExpr e) :: Columnar' (Nullable (QExpr Postgres s)) x) $
+                                  rewriteThread (Proxy @s) r)))
 
 -- | By default, Postgres will throw an error when a conflict is detected. This
 -- preserves that functionality.
