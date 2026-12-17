@@ -589,6 +589,7 @@ instance IsSql99DataTypeSyntax PgDataTypeSyntax where
 instance IsSql99CommonTableExpressionSelectSyntax PgSelectSyntax where
     type Sql99SelectCTESyntax PgSelectSyntax = PgCommonTableExpressionSyntax
 
+    withSyntax [] select = select
     withSyntax ctes (PgSelectSyntax select) =
         PgSelectSyntax $
         emit "WITH " <>
@@ -597,6 +598,7 @@ instance IsSql99CommonTableExpressionSelectSyntax PgSelectSyntax where
         select
 
 instance IsSql99RecursiveCommonTableExpressionSelectSyntax PgSelectSyntax where
+    withRecursiveSyntax [] select = select
     withRecursiveSyntax ctes (PgSelectSyntax select) =
         PgSelectSyntax $
         emit "WITH RECURSIVE " <>
